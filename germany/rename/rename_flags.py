@@ -1,183 +1,114 @@
-
-import base64
+"""ریمارک کانفیگ‌ها بر اساس کشور. هم به‌صورت ماژول و هم مستقل (links.txt -> output.txt)."""
 import ipaddress
 import json
 import socket
+import sys
 import time
 import urllib.request
-import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-INPUT = Path("links.txt")
-OUTPUT = Path("output.txt")
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import linkutils  # noqa: E402
 
-FALLBACK = "🌐 CDN | Backup"
-
-FLAGS = {
-    "DE": "🇩🇪", "FR": "🇫🇷", "NL": "🇳🇱",
-    "US": "🇺🇸", "GB": "🇬🇧", "RU": "🇷🇺",
-    "TR": "🇹🇷", "FI": "🇫🇮", "SE": "🇸🇪",
-    "CH": "🇨🇭", "AT": "🇦🇹", "IT": "🇮🇹",
-    "ES": "🇪🇸", "PL": "🇵🇱", "CA": "🇨🇦",
-    "JP": "🇯🇵", "SG": "🇸🇬", "HK": "🇭🇰",
-    "KR": "🇰🇷", "IN": "🇮🇳", "BR": "🇧🇷",
-    "UA": "🇺🇦", "RO": "🇷🇴", "BG": "🇧🇬",
-    "CZ": "🇨🇿", "BE": "🇧🇪", "NO": "🇳🇴",
-    "DK": "🇩🇰", "IE": "🇮🇪", "AU": "🇦🇺",
-    "IR": "🇮🇷", "AE": "🇦🇪", "CY": "🇨🇾",
-}
-
-ip_cache = {}
-last_request = 0
+# IP های Anycast کلادفلر کشور واقعی سرور را نشان نمی‌دهند
+CLOUDFLARE = [ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2606:4700::/32", "2a06:98c0::/29",
+)]
+_cache = {}  # ip -> country code (فقط نتایج موفق)
 
 
-def decode_base64(value):
-    value = value.strip()
-    value += "=" * (-len(value) % 4)
-    return base64.urlsafe_b64decode(value).decode("utf-8")
+def flag(code: str) -> str:
+    return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in code)
 
 
-def get_host(link):
-    protocol, _, rest = link.partition("://")
-    protocol = protocol.lower()
-
-    if protocol == "vmess":
-        try:
-            data = json.loads(decode_base64(rest.split("#")[0]))
-            return data.get("add")
-        except Exception:
-            return None
-
-    if protocol == "ss":
-        raw = rest.split("#")[0].split("?")[0]
-
-        # Legacy Shadowsocks format
-        if "@" not in raw:
-            try:
-                raw = decode_base64(raw)
-            except Exception:
-                pass
-
-        try:
-            parsed = urllib.parse.urlsplit("ss://" + raw)
-            return parsed.hostname
-        except Exception:
-            return None
-
-    try:
-        parsed = urllib.parse.urlsplit(link)
-        return parsed.hostname
-    except Exception:
-        return None
-
-
-def resolve_ip(host):
+def resolve(host: str):
     try:
         ip = ipaddress.ip_address(host)
         return str(ip) if ip.is_global else None
     except ValueError:
         pass
-
     try:
-        results = socket.getaddrinfo(host, None)
-        for result in results:
-            address = result[4][0].split("%")[0]
-            ip = ipaddress.ip_address(address)
+        infos = sorted(socket.getaddrinfo(host, None), key=lambda i: i[0] != socket.AF_INET)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
             if ip.is_global:
                 return str(ip)
     except Exception:
         pass
-
     return None
 
 
-def get_country(ip):
-    global last_request
+def resolve_all(hosts) -> dict:
+    pool = ThreadPoolExecutor(max_workers=20)
+    futures = {pool.submit(resolve, h): h for h in set(hosts) if h}
+    done, _ = wait(futures, timeout=20)
+    pool.shutdown(wait=False, cancel_futures=True)
+    return {futures[f]: f.result() for f in done}
 
-    if ip in ip_cache:
-        return ip_cache[ip]
 
-    try:
-        # Respect the free API rate limit
-        wait = 1.6 - (time.time() - last_request)
-        if wait > 0:
-            time.sleep(wait)
+def is_cdn(ip: str) -> bool:
+    addr = ipaddress.ip_address(ip)
+    return any(addr in net for net in CLOUDFLARE)
 
-        url = f"http://ip-api.com/json/{ip}?fields=status,countryCode"
+
+def lookup(ips):
+    """درخواست دسته‌ای (تا 100 آی‌پی در هر درخواست)."""
+    todo = sorted({ip for ip in ips if ip not in _cache})
+    for start in range(0, len(todo), 100):
+        chunk = todo[start:start + 100]
         req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0"}
+            "http://ip-api.com/batch?fields=status,countryCode,query",
+            data=json.dumps(chunk).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
         )
-
-        with urllib.request.urlopen(req, timeout=10) as response:
-            data = json.loads(response.read().decode())
-
-        last_request = time.time()
-
-        if data.get("status") == "success":
-            country = data.get("countryCode")
-            flag = FLAGS.get(country)
-
-            if flag:
-                ip_cache[ip] = flag
-                return flag
-
-    except Exception:
-        pass
-
-    ip_cache[ip] = FALLBACK
-    return FALLBACK
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    for row in json.load(resp):
+                        code = str(row.get("countryCode") or "")
+                        if row.get("status") == "success" and len(code) == 2 and code.isalpha():
+                            _cache[row["query"]] = code.upper()
+                break
+            except Exception as exc:
+                print(f"GeoIP error: {exc}", file=sys.stderr)
+                time.sleep(2 * (attempt + 1))
 
 
-def process_link(link):
-    original, separator, old_remark = link.partition("#")
+def rename_links(links, hints=None) -> list:
+    """hints: {key: کد کشور خروجی که تستر از داخل خود پروکسی گرفته} (دقیق‌ترین منبع)."""
+    hints = hints or {}
+    hosts = [linkutils.get_host(x) for x in links]
+    ips = resolve_all(hosts)
+    lookup(ip for ip in ips.values() if ip and not is_cdn(ip))
 
-    host = get_host(original)
-
-    if not host:
-        return original + "#" + FALLBACK
-
-    ip = resolve_ip(host)
-
-    if not ip:
-        return original + "#" + FALLBACK
-
-    flag = get_country(ip)
-
-    print(f"{host} -> {ip} -> {flag}")
-
-    return original + "#" + flag
+    result, counters = [], {}
+    for link, host in zip(links, hosts):
+        code = str(hints.get(linkutils.key(link)) or "").upper()
+        ip = ips.get(host)
+        if not (len(code) == 2 and code.isascii() and code.isalpha()):
+            code = _cache.get(ip) if ip and not is_cdn(ip) else None
+        if code:
+            label = f"{flag(code)} {code}"
+        else:
+            label = "🌐 CDN" if ip and is_cdn(ip) else "🌐 Unknown"
+        counters[label] = counters.get(label, 0) + 1
+        result.append(linkutils.set_remark(link, f"{label} {counters[label]}"))
+    return result
 
 
 def main():
-    if not INPUT.exists():
-        print("ERROR: links.txt not found!")
-        return
-
-    lines = INPUT.read_text(encoding="utf-8-sig").splitlines()
-    results = []
-
-    for line in lines:
-        line = line.strip()
-
-        if not line or line.startswith("#"):
-            continue
-
-        if "://" not in line:
-            continue
-
-        try:
-            results.append(process_link(line))
-        except Exception as error:
-            print(f"Error: {error}")
-            results.append(line.split("#")[0] + "#" + FALLBACK)
-
-    OUTPUT.write_text(
-        "\n".join(results) + ("\n" if results else ""),
-        encoding="utf-8"
-    )
-
-    print(f"\nDone! {len(results)} configs saved to output.txt")
+    source = HERE / "links.txt"
+    if not source.exists():
+        sys.exit("ERROR: links.txt not found!")
+    links = linkutils.extract(source.read_text(encoding="utf-8-sig"))
+    results = rename_links(links)
+    (HERE / "output.txt").write_text("".join(x + "\n" for x in results), encoding="utf-8")
+    print(f"Done! {len(results)} configs saved to output.txt")
 
 
 if __name__ == "__main__":
