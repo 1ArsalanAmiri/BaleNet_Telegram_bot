@@ -1,0 +1,4 @@
+telethon
+aiohttp
+aiohttp-socks
+python-socks[asyncio]
